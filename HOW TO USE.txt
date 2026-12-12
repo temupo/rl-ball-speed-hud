@@ -1,0 +1,24 @@
+BALL SPEED HUD
+==============
+
+1. Double-click BallSpeedHUD.exe. The settings menu opens the first time.
+2. Under "Game connection", if it says the game only sends 1 update per second:
+   close Rocket League, click "Set live updates to 60 / sec", then start Rocket League again.
+   (This only needs doing once.)
+3. In Rocket League, set Display Mode to "Borderless" (Settings > Video).
+   Overlays can't draw over exclusive Fullscreen.
+
+Hotkeys
+  Ctrl+Shift+B   open settings
+  Ctrl+Shift+H   hide / show the HUD
+  Your own button: settings > Extras > "Set button" (key, mouse side button
+                 or controller; press-to-toggle or hold-to-show)
+  Tray icon (near the clock): right-click for Settings / Quit.
+
+How it works
+  Reads Rocket League's official Stats API on localhost (port 49123), the same
+  data feed Psyonix provides for stream overlays. Nothing is injected into the
+  game, so it runs with Easy Anti-Cheat on. The goal-speed popup is drawn on
+  your screen only; nobody else in the lobby sees it.
+
+Rebuild from source: right-click build.ps1 > Run with PowerShell.

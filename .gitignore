@@ -1,0 +1,4 @@
+# build output (published as a Release instead)
+*.exe
+# per-user settings written next to the exe
+*.settings
