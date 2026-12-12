@@ -85,7 +85,7 @@ namespace BallSpeedHud
                         case "GoalSeconds": if (int.TryParse(v, out i)) s.GoalSeconds = Math.Max(2, Math.Min(10, i)); break;
                         case "PopupPos": s.PopupPos = v; break;
                         case "HideIdle": if (bool.TryParse(v, out b)) s.HideIdle = b; break;
-                        case "Hidden": if (bool.TryParse(v, out b)) s.Hidden = b; break;
+                        case "Hidden": break; // always start visible, so a stray Ctrl+Shift+H can't hide it for good
                         case "ShowButton": s.ShowButton = v; break;
                         case "ButtonMode": s.ButtonMode = v == "Hold" ? "Hold" : "Toggle"; break;
                         case "FirstRun": if (bool.TryParse(v, out b)) s.FirstRun = b; break;
@@ -1383,7 +1383,7 @@ namespace BallSpeedHud
     }
 
     // ------------------------------------------------------------------ settings window
-    class SettingsForm : Form
+    class SettingsForm : Form, IMessageFilter
     {
         readonly App app;
         HudSettings S { get { return app.S; } }
@@ -1408,16 +1408,121 @@ namespace BallSpeedHud
             ShowIcon = true;
             Icon = a.AppIcon;
             innerW = Theme.Px(440);
-            ClientSize = new Size(innerW + Theme.Px(40), Math.Min(Theme.Px(820), Screen.PrimaryScreen.WorkingArea.Height - Theme.Px(60)));
+            int barW = Theme.Px(12);
+            ClientSize = new Size(innerW + Theme.Px(40) + barW, Math.Min(Theme.Px(820), Screen.PrimaryScreen.WorkingArea.Height - Theme.Px(60)));
 
+            // Scrolling: a fixed viewport with the whole page inside it, moved up/down smoothly.
+            // Vertical only, always reaches the very bottom, slim custom scrollbar on the right.
+            bar = new ScrollBarStrip { Dock = DockStyle.Right, Width = barW, BackColor = Theme.Bg };
+            view = new BufferedPanel { Dock = DockStyle.Fill, BackColor = Theme.Bg };
             body = new FlowLayoutPanel
             {
-                Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true,
-                Padding = new Padding(Theme.Px(20), Theme.Px(16), Theme.Px(20), Theme.Px(20)), BackColor = Theme.Bg
+                FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding(Theme.Px(20), Theme.Px(16), Theme.Px(20), Theme.Px(28)), BackColor = Theme.Bg, Location = new Point(0, 0)
             };
-            Controls.Add(body);
+            view.Controls.Add(body);
+            Controls.Add(view);
+            Controls.Add(bar);
             Build();
             RefreshAll();
+
+            bar.Paint += PaintBar;
+            bar.MouseDown += BarDown;
+            bar.MouseMove += BarMove;
+            bar.MouseUp += (s, e) => { dragging = false; bar.Invalidate(); };
+            bar.MouseEnter += (s, e) => { barHot = true; bar.Invalidate(); };
+            bar.MouseLeave += (s, e) => { barHot = false; bar.Invalidate(); };
+            view.Resize += (s, e) => ScrollTo(scrollTarget, true);
+            body.SizeChanged += (s, e) => ScrollTo(scrollTarget, true);
+            scrollTimer = new System.Windows.Forms.Timer { Interval = 15 };
+            scrollTimer.Tick += (s, e) =>
+            {
+                scrollPos += (scrollTarget - scrollPos) * 0.35f;
+                if (Math.Abs(scrollTarget - scrollPos) < 0.5f) { scrollPos = scrollTarget; scrollTimer.Stop(); }
+                ApplyScroll();
+            };
+            Application.AddMessageFilter(this);
+        }
+
+        // ---- scrolling
+        class BufferedPanel : Panel { public BufferedPanel() { DoubleBuffered = true; } }
+        class ScrollBarStrip : Control { public ScrollBarStrip() { SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true); } }
+        Panel view; ScrollBarStrip bar; System.Windows.Forms.Timer scrollTimer;
+        float scrollPos, scrollTarget; bool dragging, barHot; int dragY; float dragStart;
+
+        protected override CreateParams CreateParams
+        {
+            get { var cp = base.CreateParams; cp.ExStyle |= 0x02000000; return cp; } // WS_EX_COMPOSITED: no flicker while scrolling
+        }
+
+        int MaxScroll { get { return Math.Max(0, body.Height - view.ClientSize.Height); } }
+
+        void ScrollTo(float y, bool instant)
+        {
+            scrollTarget = Math.Max(0, Math.Min(MaxScroll, y));
+            if (instant) { scrollPos = scrollTarget; ApplyScroll(); }
+            else if (!scrollTimer.Enabled) scrollTimer.Start();
+        }
+
+        void ApplyScroll()
+        {
+            int y = -(int)Math.Round(scrollPos);
+            if (body.Top != y) body.Top = y;
+            bar.Invalidate();
+        }
+
+        Rectangle Thumb()
+        {
+            int vh = view.ClientSize.Height, ch = Math.Max(1, body.Height);
+            if (ch <= vh) return Rectangle.Empty;
+            int h = Math.Max(Theme.Px(36), vh * vh / ch);
+            int y = (int)((vh - h) * (scrollPos / Math.Max(1, MaxScroll)));
+            return new Rectangle(Theme.Px(3), y, bar.Width - Theme.Px(6), h);
+        }
+
+        void PaintBar(object s, PaintEventArgs e)
+        {
+            var t = Thumb(); if (t.IsEmpty) return;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            var c = dragging || barHot ? Theme.Dim : Theme.Line;
+            using (var b = new SolidBrush(c)) using (var p = Draw.RoundRect(new RectangleF(t.X, t.Y + 2, t.Width, t.Height - 4), t.Width / 2f)) e.Graphics.FillPath(b, p);
+        }
+
+        void BarDown(object s, MouseEventArgs e)
+        {
+            var t = Thumb(); if (t.IsEmpty) return;
+            if (e.Y >= t.Top && e.Y <= t.Bottom) { dragging = true; dragY = e.Y; dragStart = scrollPos; }
+            else ScrollTo(scrollTarget + (e.Y < t.Top ? -1 : 1) * view.ClientSize.Height * 0.9f, false);
+        }
+
+        void BarMove(object s, MouseEventArgs e)
+        {
+            if (!dragging) return;
+            var t = Thumb(); int track = view.ClientSize.Height - t.Height;
+            if (track > 0) ScrollTo(dragStart + (e.Y - dragY) * (MaxScroll / (float)track), true);
+        }
+
+        // Mouse wheel anywhere over the window scrolls the page (not whatever control happens to have focus).
+        public bool PreFilterMessage(ref Message m)
+        {
+            if (m.Msg != 0x020A || !Visible || IsDisposed) return false;
+            if (!RectangleToScreen(ClientRectangle).Contains(Cursor.Position)) return false;
+            var hit = FindControlAt(Cursor.Position);
+            if (hit is ListBox && ((ListBox)hit).Items.Count * ((ListBox)hit).ItemHeight > hit.Height) return false;
+            int delta = (short)((long)m.WParam >> 16);
+            ScrollTo(scrollTarget - delta / 120f * Theme.Px(90), false);
+            return true;
+        }
+
+        Control FindControlAt(Point screen)
+        {
+            Control c = this;
+            while (true)
+            {
+                var child = c.GetChildAtPoint(c.PointToClient(screen), GetChildAtPointSkip.Invisible);
+                if (child == null) return c;
+                c = child;
+            }
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1921,6 +2026,11 @@ namespace BallSpeedHud
         public void ToggleHidden()
         {
             S.Hidden = !S.Hidden; S.Save(); Hud.Invalidate2();
+            if (S.Hidden && !(settings != null && settings.Visible))
+            {
+                string how = string.IsNullOrEmpty(S.ShowButton) ? "Ctrl+Shift+H" : InputWatch.Describe(S.ShowButton) + " or Ctrl+Shift+H";
+                try { tray.ShowBalloonTip(2500, "Ball Speed HUD hidden", "Press " + how + " to show it again.", ToolTipIcon.None); } catch { }
+            }
             if (settings != null && settings.Visible) settings.RefreshAll();
         }
 
