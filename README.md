@@ -8,9 +8,10 @@ Since EAC arrived, BakkesMod plugins can't run in online matches. Ball Speed HUD
 
 - **Live ball speed** in km/h or mph, updated up to 60 times a second
 - **Goal speed** shown privately when anyone scores, drawn on your screen only (nobody else in the lobby sees it). Replays don't trigger it twice.
+- **Recent top speed** (optional): a small "top" line with the fastest hit from the last 3, 5, 7 or 10 seconds, so you can still read a big hit after it's gone
 - **Classic** pixel font that looks like the old in-game plugin readout, plus 10 regular fonts
 - Styles: Minimal, Pill, Meter, Clean, Arcade
-- Any color, size, opacity, decimal places, and screen position (9 spots or drag it anywhere), on any monitor
+- Any color, size, opacity, decimal places, and screen position (9 spots or drag it anywhere), on your main screen, another screen, or whichever screen the game is on
 - **Show/hide button** you can press in-game: any key, mouse side button or controller button, as toggle or hold-to-show
 - Hides itself in menus, has a tray icon, and can start with Windows
 

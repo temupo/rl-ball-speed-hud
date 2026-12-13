@@ -30,7 +30,9 @@ namespace BallSpeedHud
         public string Anchor = "TopLeft";
         public int OffsetX = 40;
         public int OffsetY = 160;
-        public int Monitor = 0;
+        public string Monitor = "Main";   // "Main", "Game" (follow Rocket League's window) or a screen's device name
+        public bool Peak = false;         // show the fastest speed from the last few seconds
+        public int PeakSeconds = 5;
         public string Style = "Minimal";
         public string Font = "Classic";
         public int Decimals = 2;
@@ -71,7 +73,10 @@ namespace BallSpeedHud
                         case "Anchor": s.Anchor = v; break;
                         case "OffsetX": if (int.TryParse(v, out i)) s.OffsetX = i; break;
                         case "OffsetY": if (int.TryParse(v, out i)) s.OffsetY = i; break;
-                        case "Monitor": if (int.TryParse(v, out i)) s.Monitor = i; break;
+                        // old versions saved a list position, which Windows reshuffles; those all mean the main screen
+                        case "Monitor": s.Monitor = (v == "Game" || v.StartsWith(@"\\.\")) ? v : "Main"; break;
+                        case "Peak": if (bool.TryParse(v, out b)) s.Peak = b; break;
+                        case "PeakSeconds": if (int.TryParse(v, out i) && (i == 3 || i == 5 || i == 7 || i == 10)) s.PeakSeconds = i; break;
                         case "Style": s.Style = v == "Pixel" ? "Minimal" : v; break;
                         case "Font": s.Font = HudFont.Normalize(v); break;
                         case "Decimals": if (int.TryParse(v, out i)) s.Decimals = Math.Max(0, Math.Min(2, i)); break;
@@ -105,6 +110,8 @@ namespace BallSpeedHud
                 sb.AppendLine("OffsetX=" + OffsetX);
                 sb.AppendLine("OffsetY=" + OffsetY);
                 sb.AppendLine("Monitor=" + Monitor);
+                sb.AppendLine("Peak=" + Peak);
+                sb.AppendLine("PeakSeconds=" + PeakSeconds);
                 sb.AppendLine("Style=" + Style);
                 sb.AppendLine("Font=" + Font);
                 sb.AppendLine("Decimals=" + Decimals);
@@ -847,6 +854,60 @@ namespace BallSpeedHud
         public const double MaxKmh = 216; // ball's max speed (6000 uu/s)
     }
 
+    // ------------------------------------------------------------------ which screen
+    // Saved by identity (main screen / a screen's device name / "follow the game"), never by list position,
+    // because Windows reorders its screen list between restarts.
+    static class Monitors
+    {
+        static DateTime lastLook = DateTime.MinValue;
+        static Rectangle gameScreen = Rectangle.Empty;
+
+        public static Rectangle Bounds(string m)
+        {
+            if (m == "Game")
+            {
+                if ((DateTime.UtcNow - lastLook).TotalSeconds > 1)
+                {
+                    lastLook = DateTime.UtcNow;
+                    gameScreen = Rectangle.Empty;
+                    try
+                    {
+                        foreach (var p in Process.GetProcessesByName("RocketLeague"))
+                        {
+                            if (p.MainWindowHandle != IntPtr.Zero) gameScreen = Screen.FromHandle(p.MainWindowHandle).Bounds;
+                            p.Dispose();
+                        }
+                    }
+                    catch { }
+                }
+                return gameScreen.IsEmpty ? Screen.PrimaryScreen.Bounds : gameScreen;
+            }
+            if (!string.IsNullOrEmpty(m) && m != "Main")
+                foreach (var s in Screen.AllScreens) if (s.DeviceName == m) return s.Bounds;
+            return Screen.PrimaryScreen.Bounds;
+        }
+
+        // Menu choices: main screen first, then the others left to right, then "follow the game".
+        public static void Choices(out string[] labels, out string[] values)
+        {
+            var main = Screen.PrimaryScreen;
+            var others = new List<Screen>();
+            foreach (var s in Screen.AllScreens) if (!s.Primary) others.Add(s);
+            others.Sort((a, b) => a.Bounds.X.CompareTo(b.Bounds.X));
+            var l = new List<string> { "Main screen" }; var v = new List<string> { "Main" };
+            int left = 0, right = 0;
+            foreach (var s in others)
+            {
+                bool isLeft = s.Bounds.X < main.Bounds.X;
+                int n = isLeft ? ++left : ++right;
+                l.Add((isLeft ? "Left" : "Right") + " screen" + (n > 1 ? " " + n : ""));
+                v.Add(s.DeviceName);
+            }
+            l.Add("Follow game"); v.Add("Game");
+            labels = l.ToArray(); values = v.ToArray();
+        }
+    }
+
     // ------------------------------------------------------------------ live speed HUD
     class HudOverlay : LayeredWindow
     {
@@ -904,8 +965,9 @@ namespace BallSpeedHud
             fade += (goal - fade) * Math.Min(1f, dt * 10f);
             if (Math.Abs(goal - fade) < 0.01f) fade = goal;
 
+            TrackPeak();
             double v = Units.Convert(ShownKmh, S.Units);
-            string key = string.Join("|", v.ToString(S.Style == "Minimal" ? "F" + S.Decimals : "F0", CultureInfo.InvariantCulture), S.Font, S.Decimals, S.Style == "Meter" ? ((int)(ShownKmh * 2)).ToString() : "",
+            string key = string.Join("|", PeakText() ?? "", ScreenBounds().ToString(),v.ToString(S.Style == "Minimal" ? "F" + S.Decimals : "F0", CultureInfo.InvariantCulture), S.Font, S.Decimals, S.Style == "Meter" ? ((int)(ShownKmh * 2)).ToString() : "",
                 (int)(fade * 255), S.Style, S.Color.ToArgb(), S.Heat && Target > 0 ? ((int)(ShownKmh / 2)).ToString() : "", S.Size, S.Opacity, S.Units,
                 S.Anchor, S.OffsetX, S.OffsetY, S.Monitor, MoveMode, Live || Demo);
             if (key == lastKey) return;
@@ -913,11 +975,44 @@ namespace BallSpeedHud
             Render(v);
         }
 
-        Rectangle ScreenBounds()
+        Rectangle ScreenBounds() { return Monitors.Bounds(S.Monitor); }
+
+        // ---- recent top speed: rolling max of the raw speed over the last PeakSeconds
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        readonly List<KeyValuePair<double, double>> samples = new List<KeyValuePair<double, double>>();
+        public double PeakKmh;
+
+        void TrackPeak()
         {
-            var all = Screen.AllScreens;
-            var sc = (S.Monitor >= 0 && S.Monitor < all.Length) ? all[S.Monitor] : Screen.PrimaryScreen;
-            return sc.Bounds;
+            double now = clock.Elapsed.TotalSeconds;
+            if (!(Live || Demo)) { samples.Clear(); PeakKmh = 0; return; }
+            samples.Add(new KeyValuePair<double, double>(now, Target));
+            int drop = 0;
+            while (drop < samples.Count && now - samples[drop].Key > S.PeakSeconds) drop++;
+            if (drop > 0) samples.RemoveRange(0, drop);
+            double m = 0;
+            foreach (var p in samples) if (p.Value > m) m = p.Value;
+            PeakKmh = m;
+        }
+
+        string PeakText()
+        {
+            if (!S.Peak || !(Live || Demo) || PeakKmh < 1) return null;
+            int dec = S.Style == "Minimal" ? S.Decimals : 0;
+            return Units.Convert(PeakKmh, S.Units).ToString("F" + dec, CultureInfo.InvariantCulture);
+        }
+
+        Bitmap PeakBitmap(float k)
+        {
+            string txt = PeakText();
+            if (txt == null) return null;
+            Color c = S.Heat ? Draw.Heat(PeakKmh / Units.MaxKmh) : S.Color;
+            var segs = new List<Draw.Seg>
+            {
+                new Draw.Seg { Text = "top", Color = c },
+                new Draw.Seg { Text = txt, Color = c, GapEm = 0.45f }
+            };
+            return Draw.TextLine(segs, HudFont.Get(S.Font), 2f * k, 0);
         }
 
         void Render(double value)
@@ -1033,7 +1128,34 @@ namespace BallSpeedHud
         public int AnchorCol { get { return S.Anchor.EndsWith("Left") ? 0 : S.Anchor.EndsWith("Right") ? 2 : 1; } }
         public int AnchorRow { get { return S.Anchor.StartsWith("Top") ? 0 : S.Anchor.StartsWith("Bottom") ? 2 : 1; } }
 
+        // Adds the "top" line under the speed (above it when the HUD sits at the bottom of the screen).
         void Place(Bitmap bmp)
+        {
+            float k = S.Size / 100f * Draw.Dpi;
+            using (var pb = PeakBitmap(k))
+            {
+                if (pb == null) { PlaceRaw(bmp); return; }
+                int gap = (int)Math.Round(2 * k);
+                int W = Math.Max(bmp.Width, pb.Width), H = bmp.Height + gap + pb.Height;
+                int col = AnchorCol; bool above = AnchorRow == 2;
+                using (var c = new Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                {
+                    using (var g = Graphics.FromImage(c))
+                    {
+                        g.Clear(Color.Transparent);
+                        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                        g.PixelOffsetMode = PixelOffsetMode.Half;
+                        int mx = col == 0 ? 0 : col == 1 ? (W - bmp.Width) / 2 : W - bmp.Width;
+                        int px = col == 0 ? 0 : col == 1 ? (W - pb.Width) / 2 : W - pb.Width;
+                        g.DrawImage(bmp, new Rectangle(mx, above ? pb.Height + gap : 0, bmp.Width, bmp.Height));
+                        g.DrawImage(pb, new Rectangle(px, above ? 0 : bmp.Height + gap, pb.Width, pb.Height));
+                    }
+                    PlaceRaw(c);
+                }
+            }
+        }
+
+        void PlaceRaw(Bitmap bmp)
         {
             int W = bmp.Width, H = bmp.Height;
             var sb = ScreenBounds();
@@ -1122,11 +1244,7 @@ namespace BallSpeedHud
         public HudOverlay Hud;
         public GoalPopup(HudSettings s, HudOverlay hud) { S = s; Hud = hud; }
 
-        Rectangle Screen0()
-        {
-            var all = Screen.AllScreens;
-            return (S.Monitor >= 0 && S.Monitor < all.Length) ? all[S.Monitor].Bounds : Screen.PrimaryScreen.Bounds;
-        }
+        Rectangle Screen0() { return Monitors.Bounds(S.Monitor); }
 
         // Where the goal message goes: under the speed, in the chat area, or top/middle of the screen.
         Point Where(int W, int H, float k, float slide, bool minimal)
@@ -1662,6 +1780,13 @@ namespace BallSpeedHud
             End(ss);
 
             // ---- color
+            var cpk = Section("Recent top speed");
+            var spk = Begin(cpk);
+            Toggle(spk, "Show the fastest hit from the last few seconds", () => S.Peak, v => S.Peak = v);
+            Caption(spk, "Look back");
+            Segmented(spk, new[] { "3 sec", "5 sec", "7 sec", "10 sec" }, new[] { "3", "5", "7", "10" }, () => S.PeakSeconds.ToString(), v => S.PeakSeconds = int.Parse(v));
+            End(spk);
+
             var cc = Section("Color");
             var sc = Begin(cc);
             var sw = Row(sc, Theme.Px(30));
@@ -1721,10 +1846,9 @@ namespace BallSpeedHud
             });
             if (Screen.AllScreens.Length > 1)
             {
-                int n = Screen.AllScreens.Length;
-                var labels = new string[n]; var vals = new string[n];
-                for (int i = 0; i < n; i++) { labels[i] = "Monitor " + (i + 1); vals[i] = i.ToString(); }
-                Segmented(sp, labels, vals, () => S.Monitor.ToString(), v => S.Monitor = int.Parse(v));
+                string[] labels, vals;
+                Monitors.Choices(out labels, out vals);
+                Segmented(sp, labels, vals, () => S.Monitor, v => S.Monitor = v);
             }
             Toggle(sp, "Only show during matches", () => S.HideIdle, v => S.HideIdle = v);
             End(sp);
