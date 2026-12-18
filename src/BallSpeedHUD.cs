@@ -33,6 +33,7 @@ namespace BallSpeedHud
         public string Monitor = "Main";   // "Main", "Game" (follow Rocket League's window) or a screen's device name
         public bool Peak = false;         // show the fastest speed from the last few seconds
         public int PeakSeconds = 5;
+        public bool KeepRate = true;      // put PacketSendRate back to 60 after game updates reset it
         public string Style = "Minimal";
         public string Font = "Classic";
         public int Decimals = 2;
@@ -76,6 +77,7 @@ namespace BallSpeedHud
                         // old versions saved a list position, which Windows reshuffles; those all mean the main screen
                         case "Monitor": s.Monitor = (v == "Game" || v.StartsWith(@"\\.\")) ? v : "Main"; break;
                         case "Peak": if (bool.TryParse(v, out b)) s.Peak = b; break;
+                        case "KeepRate": if (bool.TryParse(v, out b)) s.KeepRate = b; break;
                         case "PeakSeconds": if (int.TryParse(v, out i) && (i == 3 || i == 5 || i == 7 || i == 10)) s.PeakSeconds = i; break;
                         case "Style": s.Style = v == "Pixel" ? "Minimal" : v; break;
                         case "Font": s.Font = HudFont.Normalize(v); break;
@@ -112,6 +114,7 @@ namespace BallSpeedHud
                 sb.AppendLine("Monitor=" + Monitor);
                 sb.AppendLine("Peak=" + Peak);
                 sb.AppendLine("PeakSeconds=" + PeakSeconds);
+                sb.AppendLine("KeepRate=" + KeepRate);
                 sb.AppendLine("Style=" + Style);
                 sb.AppendLine("Font=" + Font);
                 sb.AppendLine("Decimals=" + Decimals);
@@ -1752,6 +1755,7 @@ namespace BallSpeedHud
             feedFix.Click += (s, e) => FixFeed();
             Add(sf, feedFix, Theme.Px(32), 4);
             accented.Add(feedFix);
+            Toggle(sf, "Keep it at 60 automatically (game updates reset it)", () => S.KeepRate, v => { S.KeepRate = v; if (v) app.AutoRate(); RefreshFeed(); });
             End(sf);
 
             // ---- style
@@ -1903,14 +1907,10 @@ namespace BallSpeedHud
         {
             var ini = GameConfig.UserIni();
             if (ini == null) { MessageBox.Show(this, "Couldn't find Rocket League's TAStatsAPI.ini.\nLaunch Rocket League once, then try again.", "Ball Speed HUD"); return; }
-            if (Process.GetProcessesByName("RocketLeague").Length > 0)
-            {
-                MessageBox.Show(this, "Close Rocket League first, then click this again.\n(The game can overwrite the setting when it exits.)", "Ball Speed HUD");
-                return;
-            }
+            bool running = Process.GetProcessesByName("RocketLeague").Length > 0;
             string err;
             if (GameConfig.WriteRate(ini, 60, out err))
-                MessageBox.Show(this, "Done. Restart Rocket League once so it picks up the change.", "Ball Speed HUD");
+                MessageBox.Show(this, running ? "Done. Restart Rocket League once so it picks up the change." : "Done. It'll be smooth next time you start Rocket League.", "Ball Speed HUD");
             else
                 MessageBox.Show(this, "Couldn't change the setting:\n" + err, "Ball Speed HUD");
             RefreshFeed();
@@ -2088,10 +2088,30 @@ namespace BallSpeedHud
             Hud.Tick(dt);
             Popup.Tick(dt);
             if (++topCounter % 120 == 0) { Hud.KeepOnTop(); Popup.KeepOnTop(); }
+            if (topCounter % 200 == 1) AutoRate();   // about every 3 seconds
             if (settings != null && settings.Visible && topCounter % 6 == 0) settings.Tick();
         }
 
         public void Changed() { S.Save(); Hud.Invalidate2(); }
+
+        // Every Rocket League update replaces DefaultStatsAPI.ini, and the game then rebuilds the user's
+        // TAStatsAPI.ini from it, putting PacketSendRate back to 1. Put it back to 60 whenever that happens.
+        // Only the PacketSendRate line is changed, so the new [IniVersion] stamp stays and the game keeps it.
+        public void AutoRate()
+        {
+            if (!S.KeepRate) return;
+            var ini = GameConfig.UserIni();
+            if (ini == null) return;
+            double r = GameConfig.ReadRate(ini);
+            if (r >= 60) return;
+            string err;
+            if (!GameConfig.WriteRate(ini, 60, out err)) return;
+            if (Process.GetProcessesByName("RocketLeague").Length > 0)
+            {
+                try { tray.ShowBalloonTip(4000, "Live updates fixed", "A Rocket League update set the speed feed back to 1 per second. It's fixed; restart the game once for smooth speed.", ToolTipIcon.None); } catch { }
+            }
+            if (settings != null && !settings.IsDisposed && settings.Visible) settings.RefreshAll();
+        }
 
         public void SetMoveMode(bool on)
         {
